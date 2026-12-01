@@ -104,6 +104,13 @@ jobs:
           if [ -n "$bad" ]; then echo "::error::Unexpected files in the site:"; echo "$bad"; exit 1; fi
           ./gitleaks dir --redact --no-banner --exit-code 1 site
           grep -q "\"version\": \"${TAG#v}-app." site/build.json || { echo "::error::build.json does not carry ${TAG#v}"; exit 1; }
+          # The default Google OAuth client ID (repository variable GOOGLE_CLIENT_ID; a public identifier) must be in the app.
+          if [ -n "$GOOGLE_CLIENT_ID" ]; then
+            grep -rqF "$GOOGLE_CLIENT_ID" site --include='app-*.js' --include='chunk-*.js' || { echo "::error::GOOGLE_CLIENT_ID is set but not in the built app"; exit 1; }
+            echo "::notice::Default Google client ID included (from the GOOGLE_CLIENT_ID variable)."
+          else
+            echo "::warning::GOOGLE_CLIENT_ID is not set: users must enter the client ID in Settings."
+          fi
           cat site/build.json
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
