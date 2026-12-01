@@ -1,0 +1,125 @@
+# Baseline release → https://baseline-healthapp.github.io/
+#
+# This repository holds no application code: it builds a tagged release of the public development repository
+# TimoPlts/Health-dashboard and publishes the static app. Nothing deploys automatically:
+#   1. someone with write access starts this workflow with a release tag (e.g. v1.0.0-rc.1);
+#   2. the build job checks, tests and builds that exact tag (read-only permissions, no secrets);
+#   3. the deploy job waits in the protected "github-pages" environment until the owner approves it.
+# The site contains only static application code and public reference data: no databases, personal data, secrets
+# or analytics. Every user's data stays in their own browser storage on their own device.
+name: Release Baseline
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag in TimoPlts/Health-dashboard (e.g. v1.0.0-rc.1)"
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Check, test and build the tagged release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      TAG: ${{ inputs.tag }}
+      GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+    steps:
+      - name: Validate the tag name
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || { echo "::error::Not a release tag: $TAG"; exit 1; }
+          echo "BASELINE_HOME=$RUNNER_TEMP/baseline-ci" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: TimoPlts/Health-dashboard
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: The tag matches package.json
+        run: |
+          set -euo pipefail
+          v=$(node -p "require('./package.json').version")
+          [ "v$v" = "$TAG" ] || { echo "::error::package.json says $v, tag is $TAG"; exit 1; }
+
+      - name: Install gitleaks 8.30.1 (checksum-verified release binary)
+        run: |
+          set -euo pipefail
+          V=8.30.1
+          F=gitleaks_${V}_linux_x64.tar.gz
+          curl -sSLfO "https://github.com/gitleaks/gitleaks/releases/download/v${V}/${F}"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  ${F}" | sha256sum -c -
+          tar -xzf "$F" gitleaks
+
+      - name: Secret scan of the source
+        run: ./gitleaks dir --redact --no-banner --exit-code 1 .
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies (lockfile, no implicit native rebuild)
+        run: |
+          npm ci --ignore-scripts
+          npm rebuild esbuild
+
+      - name: Dependency audit (production dependencies)
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Type check (Windows app and PWA)
+        run: |
+          npm run lint
+          npx tsx pwa/build-app.ts --out pwa/dist-check --base /
+          npx tsc -p pwa
+
+      - name: Tests (Windows suite, and the shared code on SQLite WASM)
+        run: |
+          npm test
+          npm run test:pwa-parity
+
+      - name: PWA end-to-end tests (Chromium, fictional data)
+        run: |
+          npx playwright install --with-deps chromium
+          npx playwright test -c pwa/app.playwright.config.ts
+
+      - name: Build the site
+        run: |
+          set -euo pipefail
+          ARGS=(--out site --base /)
+          if [ -n "$GOOGLE_CLIENT_ID" ]; then ARGS+=(--google-client-id "$GOOGLE_CLIENT_ID"); fi
+          npx tsx pwa/build-app.ts "${ARGS[@]}"
+          bad=$(cd site && find . -type f ! -name '*.js' ! -name '*.css' ! -name '*.html' ! -name '*.png' ! -name '*.svg' ! -name '*.wasm' ! -name '*.webmanifest' ! -name 'build.json' ! -name '*.LEGAL.txt' ! -name '.nojekyll' || true)
+          if [ -n "$bad" ]; then echo "::error::Unexpected files in the site:"; echo "$bad"; exit 1; fi
+          ./gitleaks dir --redact --no-banner --exit-code 1 site
+          grep -q "\"version\": \"${TAG#v}-app." site/build.json || { echo "::error::build.json does not carry ${TAG#v}"; exit 1; }
+          cat site/build.json
+
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  deploy:
+    name: Publish (after the owner's approval)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
