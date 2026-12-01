@@ -81,6 +81,7 @@ jobs:
         run: |
           npm run lint
           npx tsx pwa/build-app.ts --out pwa/dist-check --base /
+          npx tsx pwa/build.ts --out pwa/dist-poc   # generates the feasibility code's migrations module
           npx tsc -p pwa
 
       - name: Tests (Windows suite, and the shared code on SQLite WASM)
